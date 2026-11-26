@@ -5,31 +5,32 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from merkle.hashing import hash_data, hash_pair
+from merkle.hashing import hash_leaf, hash_node
 
 Position = Literal["left", "right"]
 
 
 @dataclass(frozen=True)
 class ProofStep:
-    """One step of an inclusion proof: a sibling hash and which side it sits on."""
+    """One step of an inclusion proof: a sibling hash (hex) and which side it sits on."""
 
     sibling_hash: str
     position: Position
 
 
 def verify_proof(leaf_data: Any, proof: list[ProofStep], expected_root: str | None) -> bool:
-    """Return True if `leaf_data` hashes up to `expected_root` along `proof`."""
+    """Return True if `leaf_data` hashes up to `expected_root` (hex) along `proof`."""
     if not expected_root:
         return False
 
-    current_hash = hash_data(leaf_data)
+    current = hash_leaf(leaf_data)
     for step in proof:
+        sibling = bytes.fromhex(step.sibling_hash)
         if step.position == "right":
-            current_hash = hash_pair(current_hash, step.sibling_hash)
+            current = hash_node(current, sibling)
         elif step.position == "left":
-            current_hash = hash_pair(step.sibling_hash, current_hash)
+            current = hash_node(sibling, current)
         else:
             raise ValueError(f"Invalid proof position: {step.position!r}")
 
-    return current_hash == expected_root
+    return current.hex() == expected_root

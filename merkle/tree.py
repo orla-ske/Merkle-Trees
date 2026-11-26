@@ -2,28 +2,28 @@
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Iterable
 from typing import Any
 
-from merkle.hashing import hash_data, hash_pair, to_bytes
+from merkle.hashing import hash_leaf, hash_node, to_bytes
 from merkle.proof import ProofStep
 
 
-def _pad_to_even(level: list[str]) -> list[str]:
-    """Duplicate the last hash of an odd-length level so it can be paired."""
-    return level + [level[-1]] if len(level) % 2 == 1 else level
-
-
 class MerkleTree:
-    """Complete SHA-256 Merkle tree.
+    """SHA-256 Merkle tree.
 
     `levels[0]` holds the leaf hashes and `levels[-1]` holds the single root hash.
-    Odd-length levels are padded by duplicating their last hash.
+    An unpaired last node is promoted unchanged to the next level (never duplicated),
+    so every distinct list of leaves produces a distinct root.
+
+    Hashes are stored internally as raw 32-byte digests and exposed as hex strings.
     """
 
     def __init__(self, leaves: Iterable[Any] | None = None) -> None:
         self._leaves: list[bytes] = []
-        self._levels: list[list[str]] = []
+        self._levels: list[list[bytes]] = []
+        self._positions: dict[bytes, list[int]] = {}  # leaf data -> sorted indices
         self.build(leaves or [])
 
     # ------------------------------------------------------------------ build
@@ -31,17 +31,22 @@ class MerkleTree:
     def build(self, leaves: Iterable[Any]) -> str | None:
         """Build every level bottom-up from `leaves` and return the new root."""
         self._leaves = [to_bytes(item) for item in leaves]
+        self._positions = {}
+        for index, data in enumerate(self._leaves):
+            self._positions.setdefault(data, []).append(index)
+
         self._levels = []
         if not self._leaves:
             return None
 
-        current_level = [hash_data(item) for item in self._leaves]
+        current_level = [hash_leaf(data) for data in self._leaves]
         self._levels.append(current_level)
-
         while len(current_level) > 1:
-            padded = _pad_to_even(current_level)
             current_level = [
-                hash_pair(padded[i], padded[i + 1]) for i in range(0, len(padded), 2)
+                hash_node(current_level[i], current_level[i + 1])
+                if i + 1 < len(current_level)
+                else current_level[i]  # promote the unpaired node
+                for i in range(0, len(current_level), 2)
             ]
             self._levels.append(current_level)
 
@@ -50,41 +55,72 @@ class MerkleTree:
     # --------------------------------------------------------------- mutation
 
     def add_leaf(self, data: Any) -> str | None:
-        """Append one leaf, rebuild the tree, and return the new root."""
-        return self.add_leaves([data])
+        """Append one leaf in O(log n) and return the new root."""
+        raw = to_bytes(data)
+        self._positions.setdefault(raw, []).append(len(self._leaves))
+        self._leaves.append(raw)
+
+        if not self._levels:
+            self._levels.append([hash_leaf(raw)])
+            return self.root
+
+        self._levels[0].append(hash_leaf(raw))
+
+        # Only the last node of each level can change; walk it up to the root.
+        depth = 0
+        while len(self._levels[depth]) > 1:
+            level = self._levels[depth]
+            position = len(level) - 1
+            if position % 2 == 1:
+                parent_hash = hash_node(level[position - 1], level[position])
+            else:
+                parent_hash = level[position]  # unpaired: promote
+
+            if depth + 1 == len(self._levels):
+                self._levels.append([])
+            parent_level = self._levels[depth + 1]
+            parent_index = position // 2
+            if parent_index < len(parent_level):
+                parent_level[parent_index] = parent_hash
+            else:
+                parent_level.append(parent_hash)
+            depth += 1
+
+        return self.root
 
     def add_leaves(self, items: Iterable[Any]) -> str | None:
-        """Append several leaves, rebuild the tree, and return the new root."""
-        new_leaves = [to_bytes(item) for item in items]
-        if not new_leaves:
-            return self.root
-        return self.build(self._leaves + new_leaves)
+        """Append several leaves (O(log n) each) and return the new root."""
+        for item in items:
+            self.add_leaf(item)
+        return self.root
 
     def update_leaf(self, index: int, data: Any) -> str | None:
         """Replace the leaf at `index`, rebuild the whole tree, and return the new root."""
         self._check_leaf_index(index)
-        self._leaves[index] = to_bytes(data)
-        return self.build(self._leaves)
+        leaves = list(self._leaves)
+        leaves[index] = to_bytes(data)
+        return self.build(leaves)
 
     def update_leaf_incremental(self, index: int, data: Any) -> str | None:
         """Replace the leaf at `index`, recompute only its ancestors, and return the new root."""
         self._check_leaf_index(index)
+        raw = to_bytes(data)
+        self._move_position(index, self._leaves[index], raw)
+        self._leaves[index] = raw
 
-        self._leaves[index] = to_bytes(data)
-        current_hash = hash_data(data)
-        self._levels[0][index] = current_hash
+        current = hash_leaf(raw)
+        self._levels[0][index] = current
 
         position = index
         for depth, level in enumerate(self._levels[:-1]):
-            if position % 2 == 0:
-                # Right sibling, or itself when it is the unpaired last node.
-                sibling = level[position + 1] if position + 1 < len(level) else current_hash
-                current_hash = hash_pair(current_hash, sibling)
-            else:
-                current_hash = hash_pair(level[position - 1], current_hash)
+            if position % 2 == 1:
+                current = hash_node(level[position - 1], current)
+            elif position + 1 < len(level):
+                current = hash_node(current, level[position + 1])
+            # else: unpaired node, promoted unchanged
 
             position //= 2
-            self._levels[depth + 1][position] = current_hash
+            self._levels[depth + 1][position] = current
 
         return self.root
 
@@ -92,8 +128,8 @@ class MerkleTree:
 
     @property
     def root(self) -> str | None:
-        """The Merkle root hash, or None if the tree is empty."""
-        return self._levels[-1][0] if self._levels else None
+        """The Merkle root hash (hex), or None if the tree is empty."""
+        return self._levels[-1][0].hex() if self._levels else None
 
     @property
     def height(self) -> int:
@@ -102,32 +138,37 @@ class MerkleTree:
 
     @property
     def leaf_hashes(self) -> list[str]:
-        """A copy of the leaf-level hashes."""
-        return list(self._levels[0]) if self._levels else []
+        """The leaf-level hashes as hex strings."""
+        return [h.hex() for h in self._levels[0]] if self._levels else []
 
     def level_hashes(self, level_index: int) -> list[str]:
-        """Return a copy of the hashes at `level_index` (0 = leaves, height - 1 = root)."""
+        """Return the hashes (hex) at `level_index` (0 = leaves, height - 1 = root)."""
         if not 0 <= level_index < len(self._levels):
             raise IndexError("Level index out of range.")
-        return list(self._levels[level_index])
+        return [h.hex() for h in self._levels[level_index]]
 
     def index_of(self, data: Any) -> int:
-        """Return the index of the first leaf equal to `data`, or -1 if absent."""
-        try:
-            return self._leaves.index(to_bytes(data))
-        except ValueError:
-            return -1
+        """Return the index of the first leaf equal to `data`, or -1 if absent. O(1)."""
+        indices = self._positions.get(to_bytes(data))
+        return indices[0] if indices else -1
+
+    def indices_of(self, data: Any) -> list[int]:
+        """Return every index whose leaf equals `data`, in ascending order."""
+        return list(self._positions.get(to_bytes(data), []))
 
     def __len__(self) -> int:
         return len(self._leaves)
 
     def __contains__(self, data: Any) -> bool:
-        return self.index_of(data) != -1
+        return to_bytes(data) in self._positions
 
     # ----------------------------------------------------------------- proofs
 
     def generate_proof(self, index: int) -> list[ProofStep]:
-        """Return the inclusion proof for the leaf at `index`, ordered leaf to root."""
+        """Return the inclusion proof for the leaf at `index`, ordered leaf to root.
+
+        Levels where the node is unpaired (promoted) contribute no step.
+        """
         if not self._levels:
             raise ValueError("Cannot generate a proof for an empty Merkle tree.")
         self._check_leaf_index(index)
@@ -135,11 +176,10 @@ class MerkleTree:
         proof: list[ProofStep] = []
         position = index
         for level in self._levels[:-1]:
-            padded = _pad_to_even(level)
-            if position % 2 == 0:
-                proof.append(ProofStep(padded[position + 1], "right"))
-            else:
-                proof.append(ProofStep(padded[position - 1], "left"))
+            if position % 2 == 1:
+                proof.append(ProofStep(level[position - 1].hex(), "left"))
+            elif position + 1 < len(level):
+                proof.append(ProofStep(level[position + 1].hex(), "right"))
             position //= 2
 
         return proof
@@ -160,7 +200,7 @@ class MerkleTree:
                 label = "Leaves"
             else:
                 label = f"Level {depth}"
-            lines.append(f"{label}: {[h[:12] + '...' for h in self._levels[depth]]}")
+            lines.append(f"{label}: {[h.hex()[:12] + '...' for h in self._levels[depth]]}")
         return "\n".join(lines)
 
     def __repr__(self) -> str:
@@ -171,3 +211,11 @@ class MerkleTree:
     def _check_leaf_index(self, index: int) -> None:
         if not 0 <= index < len(self._leaves):
             raise IndexError("Leaf index out of range.")
+
+    def _move_position(self, index: int, old: bytes, new: bytes) -> None:
+        """Keep the data -> indices lookup in sync when leaf `index` changes."""
+        old_indices = self._positions[old]
+        old_indices.remove(index)
+        if not old_indices:
+            del self._positions[old]
+        bisect.insort(self._positions.setdefault(new, []), index)

@@ -1,9 +1,17 @@
-"""SHA-256 hashing helpers used by the Merkle tree."""
+"""SHA-256 hashing helpers used by the Merkle tree.
+
+Leaves and internal nodes are hashed with different one-byte prefixes
+(RFC 6962 style), so a leaf can never be mistaken for an internal node.
+Internal nodes hash the raw 32-byte child digests, not their hex text.
+"""
 
 from __future__ import annotations
 
 import hashlib
 from typing import Any
+
+LEAF_PREFIX = b"\x00"
+NODE_PREFIX = b"\x01"
 
 
 def to_bytes(data: Any) -> bytes:
@@ -15,11 +23,11 @@ def to_bytes(data: Any) -> bytes:
     return str(data).encode("utf-8")
 
 
-def hash_data(data: Any) -> str:
-    """Return the 64-character lowercase SHA-256 hex digest of `data`."""
-    return hashlib.sha256(to_bytes(data)).hexdigest()
+def hash_leaf(data: Any) -> bytes:
+    """Return the 32-byte digest SHA-256(0x00 || data) for a leaf."""
+    return hashlib.sha256(LEAF_PREFIX + to_bytes(data)).digest()
 
 
-def hash_pair(left_hash: str, right_hash: str) -> str:
-    """Return the parent hash of two child hex digests, combined left-to-right."""
-    return hashlib.sha256((left_hash + right_hash).encode("utf-8")).hexdigest()
+def hash_node(left: bytes, right: bytes) -> bytes:
+    """Return the 32-byte digest SHA-256(0x01 || left || right) for an internal node."""
+    return hashlib.sha256(NODE_PREFIX + left + right).digest()
