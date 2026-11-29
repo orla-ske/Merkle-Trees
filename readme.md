@@ -6,7 +6,7 @@ ii.3502 distributed architecture and programming, tp4. a log server keeps an app
 
 | member | what they did |
 |-|-|
-| orlando KODJO | merkle tree package: `merkle/hashing.py`, `merkle/proof.py`, `merkle/tree.py`, `merkle/__init__.py`, `main.py`, first version of the guide |
+| orlando KODJO | merkle tree package: `merkle/hashing.py`, `merkle/proof.py`, `merkle/tree.py`, `merkle/__init__.py`, `main.py`, first version of the guide, demo video |
 | jingkang CHEN | log server in `server/server.py`: build from file, `get_root`, `append`, `append_batch`, `gen_path`, `gen_proof`, and the threaded xml-rpc server for the bonus |
 | anshuman krishna YADAV | node view `merkle/node.py`, auditor `auditor/`, rpc client `client.py`, scenario demo `demo.py`, tests `tests/`, readme, guide cleanup, report |
 
