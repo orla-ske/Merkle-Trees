@@ -1,172 +1,126 @@
-# SHA-256 Merkle Tree — Design Guide & Demo Script
+## merkle tree guide
 
-This document explains the Merkle tree in this project from first principles: what it
-is, how it is built, every design decision made in the code, the security problems
-it avoids, and a step-by-step script for presenting a live demo.
+longer notes on how the tree, the log server and the auditor work, with worked examples using real hashes from this code. for how to run things, see `readme.md`.
 
----
+## what a merkle tree is
 
-## Table of contents
+a binary tree of hashes:
 
-1. [What is a Merkle tree?](#1-what-is-a-merkle-tree)
-2. [Why it matters in distributed systems](#2-why-it-matters-in-distributed-systems)
-3. [Project layout](#3-project-layout)
-4. [How the tree is built](#4-how-the-tree-is-built)
-5. [Inclusion proofs](#5-inclusion-proofs)
-6. [Operations and their cost](#6-operations-and-their-cost)
-7. [Design decisions](#7-design-decisions)
-8. [Security: problems avoided](#8-security-problems-avoided)
-9. [API reference](#9-api-reference)
-10. [Demo script (for presenting)](#10-demo-script-for-presenting)
-11. [Likely questions & answers](#11-likely-questions--answers)
-12. [Glossary](#12-glossary)
-
----
-
-## 1. What is a Merkle tree?
-
-A **Merkle tree** (hash tree) is a binary tree where:
-
-- every **leaf** holds the hash of a piece of data (an event, a transaction, a file block);
-- every **internal node** holds the hash of its two children combined;
-- the single hash at the top, the **root**, is a fingerprint of *all* the data.
+- each leaf is the hash of one log event
+- each internal node is the hash of its two children
+- the root is one hash that covers every event
 
 ```
-                 Root = H(N01 , N23)
-                /                  \
-        N01 = H(L0, L1)        N23 = H(L2, L3)
-         /        \              /        \
-   L0=H(A)    L1=H(B)      L2=H(C)    L3=H(D)
-      |          |            |          |
-      A          B            C          D        ← the actual data
+                h1..4 = H(h1..2, h3..4)
+               /                       \
+     h1..2 = H(h1, h2)          h3..4 = H(h3, h4)
+       /        \                 /        \
+   h1=H(e1)   h2=H(e2)        h3=H(e3)   h4=H(e4)
 ```
 
-**Key property:** change *any* bit of *any* leaf and the root changes. So two parties
-that agree on a 32-byte root agree on the entire dataset — without exchanging it.
+change one bit of one event and the root changes. so two parties that agree on the root agree on the whole log.
 
-The second key property is **inclusion proofs**: to prove that `C` is in the tree,
-you only need `C`, the sibling hashes on its path (`L3`, then `N01`), and the root.
-That is `log₂(n)` hashes instead of all `n` items.
+to prove one event is in the log you only need the sibling hashes on its way up to the root, so about log2(n) hashes instead of the whole log.
 
----
+## where it is used
 
-## 2. Why it matters in distributed systems
+| system | use |
+|-|-|
+| bitcoin, ethereum | block header holds the merkle root of all transactions, light clients verify a payment with a short proof |
+| certificate transparency (rfc 6962) | append-only public log of tls certificates, auditors check inclusion and that history was not rewritten |
+| git | commits and trees are content-addressed hashes |
+| cassandra, dynamodb | replicas compare roots and only go down into subtrees that differ |
 
-| System | What the Merkle tree is used for |
-|---|---|
-| **Bitcoin / Ethereum** | The block header stores a Merkle root of all transactions. Light clients (SPV) verify a payment with a short proof instead of downloading the block. |
-| **Certificate Transparency** (RFC 6962) | Append-only public log of TLS certificates. Auditors check that a certificate is in the log and that the log was never rewritten. |
-| **Git** | Commits and trees are content-addressed hashes; a commit hash pins the whole repository state. |
-| **Cassandra / DynamoDB** | Anti-entropy: replicas compare Merkle roots, then descend only into subtrees whose hashes differ to find out-of-sync data. |
-| **IPFS / BitTorrent** | Verify each downloaded chunk independently against a trusted root. |
-
-The common theme: **untrusted parties + a small trusted value (the root) = verifiable data.**
-
----
-
-## 3. Project layout
-
-```
-Lab4/
-├── merkle/
-│   ├── __init__.py   # public exports
-│   ├── hashing.py    # to_bytes, hash_leaf, hash_node (+ domain-separation prefixes)
-│   ├── proof.py      # ProofStep dataclass, verify_proof()
-│   └── tree.py       # MerkleTree class
-├── main.py           # runnable demo
-└── MERKLE_TREE_GUIDE.md
-```
-
-Each module has one job:
-
-- **`hashing.py`** — *how* things are hashed. Nothing else knows about SHA-256 details.
-- **`proof.py`** — *how* a proof is represented and checked. Needs no tree at all.
-- **`tree.py`** — *the data structure*: storing levels, appending, updating, producing proofs.
-
-Run the demo with:
-
-```bash
-python3 main.py
-```
-
----
-
-## 4. How the tree is built
-
-### 4.1 Normalising input — `to_bytes`
-
-Hash functions operate on bytes, so every input is converted first:
-
-| Input type | Conversion |
-|---|---|
-| `bytes` | used as-is |
-| `bytearray` | `bytes(value)` |
-| anything else (`str`, `int`, …) | `str(value).encode("utf-8")` |
-
-So `"event-1"`, `b"event-1"` and `bytearray(b"event-1")` are the same leaf.
-
-### 4.2 Hashing with domain separation
+## hashing
 
 ```python
 LEAF_PREFIX = b"\x00"
 NODE_PREFIX = b"\x01"
 
-hash_leaf(data)         = SHA256(0x00 || data)
-hash_node(left, right)  = SHA256(0x01 || left || right)
+hash_leaf(event)       = sha256(0x00 | utf8(event))
+hash_node(left, right) = sha256(0x01 | left | right)
 ```
 
-- `||` means byte concatenation.
-- `left` and `right` are the **raw 32-byte digests** of the children (not hex text).
-- The different prefixes guarantee a leaf hash can never equal an internal node hash
-  (see [§8.2](#82-second-preimage-attack-leaf-vs-node-confusion)).
-- **Order matters**: `hash_node(a, b) != hash_node(b, a)`. That is why proofs record
-  whether each sibling is on the left or right.
+- `|` is byte concatenation
+- `left` and `right` are the raw 32-byte digests, not hex text
+- order matters, `hash_node(a, b) != hash_node(b, a)`, so a proof has to say which side each sibling is on
+- `to_bytes` turns any input into bytes: `bytes` as is, `bytearray` copied, anything else `str(x).encode("utf-8")`
 
-### 4.3 Storage: a list of levels
+the two prefixes keep leaves and internal nodes apart (see the security section).
 
-The tree is not stored as node objects with pointers. It is stored as a list of lists:
+## how the tree is stored
+
+### level lists (`merkle/tree.py`)
 
 ```python
-self._leaves    : list[bytes]          # raw leaf data
-self._levels    : list[list[bytes]]    # _levels[0] = leaf hashes ... _levels[-1] = [root]
-self._positions : dict[bytes, list[int]]  # leaf data -> sorted indices (fast lookup)
+self._leaves    : list[bytes]             # raw events
+self._levels    : list[list[bytes]]       # _levels[0] = leaf hashes ... _levels[-1] = [root]
+self._positions : dict[bytes, list[int]]  # event -> indices, for fast lookup
 ```
 
-Navigation is pure index arithmetic:
+| relation | formula |
+|-|-|
+| parent of node i | i // 2 on the level above |
+| sibling of node i | i + 1 if i is even, i - 1 if i is odd |
+| children of node p | 2p and 2p + 1 on the level below |
 
-| Relationship | Formula |
-|---|---|
-| parent of node `i` | `i // 2` on the level above |
-| sibling of node `i` | `i + 1` if `i` is even, `i - 1` if `i` is odd |
-| children of parent `p` | `2p` and `2p + 1` on the level below |
+when a level has an odd number of nodes, the last one has no partner. it is promoted unchanged to the next level, never duplicated.
 
-### 4.4 Odd-sized levels: promotion
+### node view (`merkle/node.py`)
 
-When a level has an odd number of nodes, the last one has no partner. This
-implementation **promotes it unchanged** to the next level:
+the lab asks for nodes that store their hash, left and right children, and the range of events they cover. `MerkleNode` does that:
 
 ```python
-parent = hash_node(level[i], level[i+1])  if i + 1 < len(level)
-         else level[i]                     # unpaired → promoted as-is
+from merkle import build_nodes
+
+root = build_nodes(["e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8"])
+root                      # MerkleNode(h1..8=7dc0f08884fa...)
+root.right                # MerkleNode(h5..8=dda44e8c742b...)
+root.right.start, root.right.end   # (5, 8)
+root.left.left.left       # MerkleNode(h1=d38b823b0704...)
 ```
 
-### 4.5 Worked example: 6 events
+`MerkleNode.leaf(event, i)` and `MerkleNode.internal(left, right)` are the two constructors from the lab sheet. `build_nodes` splits at the largest power of two below n, which gives the same shape (and the same root) as promoting the unpaired node in the level lists. the tests check this for every size from 1 to 39.
 
-This is the exact tree the demo builds (`event-1` … `event-6`), hashes abbreviated:
+## worked example: 8 events (figure 1 of the lab)
+
+`python3 demo.py 1`, log `e1 .. e8`:
 
 ```
-Level 3 (Root)            4cf155…
+                          h1..8 = 7dc0f08884fa
+                    /                           \
+          h1..4 = 7abfaa969284             h5..8 = dda44e8c742b
+          /              \                  /              \
+  h1..2 = 1ae210a5   h3..4 = c94526ea   h5..6 = 522d9d79   h7..8 = 5eda4828
+    /      \           /      \           /      \           /      \
+ d38b823b e76eb1b9  d5bdb58a 8e1f887c  ae486abe a63dce61  316e3949 0c967161
+   e1       e2        e3       e4        e5       e6        e7       e8
+```
+
+hand check for 2 events, also printed by the demo:
+
+```python
+import hashlib
+h1 = hashlib.sha256(b"\x00" + b"e1").digest()
+h2 = hashlib.sha256(b"\x00" + b"e2").digest()
+hashlib.sha256(b"\x01" + h1 + h2).hexdigest()   # 1ae210a506da... = h1..2
+```
+
+## worked example: 6 events with promotion
+
+this is the tree `main.py` builds (`event-1` .. `event-6`), hashes cut short:
+
+```
+level 3 (root)            4cf155
                        /          \
-Level 2           bea3b6…          270fe0…   ← promoted from Level 1
-                 /      \              |
-Level 1     6cb734…   124ff4…      270fe0…   = H(e5, e6)
-            /    \     /    \       /    \
-Level 0  a9e889 4fb70d 5f3e69 ae3239 cd60f6 855a91
-         event-1 event-2 event-3 event-4 event-5 event-6
+level 2           bea3b6           270fe0     <- promoted from level 1
+                 /      \             |
+level 1     6cb734    124ff4       270fe0     = H(e5, e6)
+            /    \     /    \      /    \
+level 0  a9e889 4fb70d 5f3e69 ae3239 cd60f6 855a91
 ```
 
-Level 1 has 3 nodes, so `270fe0…` has no partner and appears again, unchanged, on
-Level 2. Running `print(tree)` shows exactly this:
+level 1 has 3 nodes, so `270fe0` has no partner and shows up again on level 2. `print(tree)` gives:
 
 ```
 Root: ['4cf1550349e5...']
@@ -175,367 +129,190 @@ Level 1: ['6cb734bb736b...', '124ff4af12aa...', '270fe07f49b2...']
 Leaves: ['a9e8895f52fa...', '4fb70daa0a6d...', '5f3e698cf937...', 'ae323974ae1f...', 'cd60f6c2f106...', '855a91c6bbe9...']
 ```
 
----
+## audit paths
 
-## 5. Inclusion proofs
+### what the server sends
 
-### 5.1 What a proof is
+`LogServer.gen_path(i)` (1-based) returns the sibling hashes from the leaf up to the root. each step is a `ProofStep(sibling_hash, position)`. over rpc it becomes a dict with the same two keys.
 
-A proof is the list of sibling hashes from a leaf up to the root, each tagged with
-the side it sits on:
+walking up from the leaf:
 
-```python
-@dataclass(frozen=True)
-class ProofStep:
-    sibling_hash: str               # hex
-    position: Literal["left", "right"]
+- index odd: sibling is on the left
+- index even and a right neighbour exists: sibling is on the right
+- node is unpaired (promoted): no step for this level
+
+### example: genPath(4) on 8 events (figure 2)
+
+```
+genPath(4) = ['h3', 'h1..2', 'h5..8']
+  h3      left  d5bdb58a19173a6a...
+  h1..2   left  1ae210a506da2f02...
+  h5..8   right dda44e8c742b4d19...
 ```
 
-### 5.2 Generating a proof — `tree.generate_proof(index)`
+the auditor checks it like this:
 
-Walk from the leaf to the root. At each level:
+| step | computation | result |
+|-|-|-|
+| start | hash_leaf("e4") | 8e1f887c = h4 |
+| 1 | hash_node(h3, h4) | c94526ea = h3..4 |
+| 2 | hash_node(h1..2, h3..4) | 7abfaa96 = h1..4 |
+| 3 | hash_node(h1..4, h5..8) | 7dc0f088 = h1..8, same as trusted root |
 
-- node index odd → sibling is on the **left** (`index - 1`);
-- node index even and a right neighbour exists → sibling is on the **right** (`index + 1`);
-- node is unpaired (promoted) → **no step** for this level.
-
-Then `index //= 2` and move up.
-
-### 5.3 Verifying a proof — `verify_proof(leaf_data, proof, root)`
-
-```python
-current = hash_leaf(leaf_data)
-for step in proof:
-    if step.position == "right": current = hash_node(current, sibling)
-    else:                        current = hash_node(sibling, current)
-return current.hex() == root
-```
-
-### 5.4 Worked example: proving `event-5` (index 4)
+### example: event-5 in the 6 event tree
 
 ```
 proof = [
-  ProofStep('855a91c6…', 'right'),   # event-6's leaf hash
-  ProofStep('bea3b67f…', 'left'),    # hash of the whole left half (events 1–4)
+  ProofStep('855a91c6...', 'right'),   # leaf hash of event-6
+  ProofStep('bea3b67f...', 'left'),    # hash of events 1-4
 ]
 ```
 
-Verification by hand:
+| step | computation | result |
+|-|-|-|
+| start | hash_leaf("event-5") | cd60f6 |
+| 1 (right) | hash_node(cd60f6, 855a91) | 270fe0 |
+| none | level 1 node is unpaired, promoted | 270fe0 |
+| 2 (left) | hash_node(bea3b6, 270fe0) | 4cf155 = root |
 
-| Step | Computation | Result |
-|---|---|---|
-| start | `hash_leaf("event-5")` | `cd60f6…` |
-| 1 (right) | `hash_node(cd60f6…, 855a91…)` | `270fe0…` |
-| — | Level 1 node is unpaired → promoted, no step | `270fe0…` |
-| 2 (left) | `hash_node(bea3b6…, 270fe0…)` | `4cf155…` = **root ✔** |
+events 1 to 4 need 3 steps, events 5 and 6 only need 2 because of the promotion. a proof has at most height - 1, about ceil(log2 n), steps.
 
-Only **2 hashes** were needed instead of all 6 events. Leaves 1–4 need 3 steps;
-leaves 5–6 need 2 because of the promotion. In general a proof has at most
-`height − 1 ≈ ⌈log₂ n⌉` steps.
+### how the auditor checks it (`Auditor.is_member`)
 
-### 5.5 Why `verify_proof` is a standalone function
+1. the auditor already holds a trusted size n and root (read at start, or after a checked growth)
+2. it asks the server for `gen_path(i)`
+3. it works out the side of each step from i and n by itself, the side sent by the server is ignored. if the number of hashes does not match, it fails
+4. it starts from `hash_leaf(event)` and hashes up, then compares with the trusted root
 
-The verifier needs **only** the leaf data, the proof, and a trusted root — never the
-tree. That is the whole point: a light client or auditor can check inclusion without
-holding the dataset. Making it a free function (not a method) makes that explicit.
+`merkle.verify_proof(leaf, proof, root)` from orlando's code does the same check but trusts the `position` field in each step.
 
----
+## consistency proofs
 
-## 6. Operations and their cost
+### example: genProof(6) on 8 events (figure 3)
 
-`n` = number of leaves.
-
-| Operation | Method | Time | Notes |
-|---|---|---|---|
-| Build from scratch | `MerkleTree(items)` / `build(items)` | O(n) | Every node hashed once (≈ 2n hashes). |
-| Append one leaf | `add_leaf(x)` | **O(log n)** | Only the right edge of the tree changes. |
-| Append many | `add_leaves(xs)` | O(k log n) | Calls `add_leaf` per item. |
-| Update (reference) | `update_leaf(i, x)` | O(n) | Full rebuild — simple, obviously correct. |
-| Update (fast) | `update_leaf_incremental(i, x)` | **O(log n)** | Recomputes only the path to the root. |
-| Root | `tree.root` | O(1) | |
-| Lookup | `index_of(x)`, `x in tree` | **O(1)** average | Dictionary lookup. |
-| All positions | `indices_of(x)` | O(k) | k = number of duplicates. |
-| Proof | `generate_proof(i)` | O(log n) | |
-| Verify | `verify_proof(...)` | O(log n) | |
-
-### 6.1 How O(log n) append works
-
-With the promotion rule, adding a leaf at the end can only change the **last node of
-each level**. So `add_leaf`:
-
-1. appends the new leaf hash to level 0;
-2. at each level, recomputes the last node's parent — `hash_node(prev, last)` if the
-   last index is odd, otherwise promote `last`;
-3. writes it into the parent level (replacing the old last node or appending a new one);
-4. creates a new top level whenever the old top grows to 2 nodes.
-
-About `log₂ n` hashes per append instead of `2n` for a rebuild.
-
-### 6.2 How O(log n) update works
-
-`update_leaf_incremental` replaces the leaf hash, then walks up exactly like proof
-generation: combine with the left or right sibling (or promote if unpaired), write the
-new value into the parent slot, repeat. It always produces the same root as the full
-rebuild in `update_leaf` — the slow version is kept on purpose as a reference to
-check the fast one against.
-
----
-
-## 7. Design decisions
-
-| # | Decision | Alternative | Why this choice |
-|---|---|---|---|
-| 1 | **List of levels** for storage | Node objects with left/right pointers | Compact, cache-friendly, and parent/sibling are just `i // 2` and `i ± 1`. Easy to print and debug. |
-| 2 | **Keep raw leaf data** (`_leaves`) | Store only hashes | Enables full rebuilds, lookups by value, and `x in tree`. |
-| 3 | **Promote** unpaired nodes | Duplicate the last node (Bitcoin) | Duplication lets two different lists share a root (§8.1). Promotion also makes O(log n) appends possible. |
-| 4 | **Domain-separated hashing** (`0x00` / `0x01`) | Plain `SHA256(data)` everywhere | Prevents leaf/node confusion attacks (§8.2). Same approach as RFC 6962. |
-| 5 | **Raw 32-byte digests internally**, hex externally | Hex strings everywhere | Hashing 65 bytes instead of 129, half the memory; hex is still used at the API boundary because it is readable and JSON-friendly. |
-| 6 | **SHA-256** | SHA-1, MD5, BLAKE3 | Standard, collision-resistant, in Python's `hashlib`, used by Bitcoin and CT. |
-| 7 | **`ProofStep` frozen dataclass** | `dict` like `{"position": …, "hash": …}` | Immutable, typed, typos raise errors instead of silently returning `None`. |
-| 8 | **`verify_proof` is a free function** | Method on the tree | Verification must not require the tree (§5.5). |
-| 9 | **Dictionary index** `data → sorted [indices]` | Linear scan of `_leaves` | O(1) lookup; sorted list keeps "first match" cheap and supports duplicates via `indices_of`. Kept in sync on every update. |
-| 10 | **Two update methods** | Only the fast one | The full rebuild is a trustworthy reference for checking the incremental logic. |
-| 11 | **Pythonic API** — properties, `len()`, `in`, `print()` | `get_root()`, `get_leaf_count()`… | Reads like built-in collections; less to memorise. |
-| 12 | **Return copies / hex**, keep internals `_private` | Expose internal lists | Callers cannot corrupt the tree by mutating returned values. |
-| 13 | **Empty tree → `root is None`** | Hash of empty string | Makes "no data" explicit; `verify_proof` returns `False` for a `None` root. |
-
----
-
-## 8. Security: problems avoided
-
-### 8.1 Duplicate-last-node collision (CVE-2012-2459)
-
-If an odd level duplicates its last node, then:
+the auditor trusts the old log of 6 events, root `h1..6 = 0ec8a9f52750`. the server now has 8 events.
 
 ```
-[A, B, C]     → level 1: H(A,B), H(C,C)
-[A, B, C, C]  → level 1: H(A,B), H(C,C)     ← identical!
+genProof(6) = ['h5..6', 'h7..8', 'h1..4']
 ```
 
-Two **different** lists give the **same root**. In Bitcoin this let an attacker make a
-valid block look invalid by appending a duplicated transaction (CVE-2012-2459).
+- old root: `hash_node(h1..4, h5..6)` = 0ec8a9f52750 = h1..6
+- new root: `hash_node(h1..4, hash_node(h5..6, h7..8))` = 7dc0f08884fa = h1..8
 
-**Our fix:** promotion. `[A,B,C]` gives `H(H(A,B), L_C)`, while `[A,B,C,C]` gives
-`H(H(A,B), H(L_C,L_C))` — different roots.
+both match, so the 8 event log starts with the exact same 6 events.
 
-### 8.2 Second-preimage attack (leaf vs node confusion)
+the lab sheet writes the list as `[h7..8, h5..6, h1..4]`. same hashes, the server returns them in rfc 6962 order.
 
-Without prefixes, an internal node is `SHA256(left || right)` and a leaf is
-`SHA256(data)`. An attacker can submit a *leaf* whose data is exactly `left || right`
-— it hashes to the same value as the internal node, so a "proof" for fake data
-verifies against the real root.
+### how the server builds it (`LogServer.gen_proof`)
 
-**Our fix:** leaves hash `0x00 || data`, nodes hash `0x01 || left || right`. A leaf
-hash and a node hash can never be computed from the same bytes.
+rfc 6962 section 2.1.2, `SUBPROOF(m, D[0:n], true)`: split at k, the largest power of two below n. if m <= k, go left and add the hash of the right part. otherwise go right and add the hash of the left part. stop when m equals the subtree size. each subtree hash is read straight from the level lists.
 
-### 8.3 What the root does *not* protect against
+### how the auditor checks it (`Auditor.is_consistent`)
 
-- **It does not prove a leaf's index** by itself — a proof says "this data is in the
-  tree", not "at position 4". Systems that need the position also sign/verify the
-  index and tree size (as Certificate Transparency does).
-- **It does not authenticate who built the tree.** The root must come from a trusted
-  source (a signed block header, a signed log head, …).
-- **Old proofs break after an update.** That is intended: the demo shows an old proof
-  failing against the new root.
+rfc 9162 section 2.1.4.2. the auditor walks the proof with two running hashes, one for the old root and one for the new root, and at the end both must equal the trusted values. if m is a power of two, the old root itself is the first node.
 
----
+`Auditor.check_growth()` puts it together: read the new size and root, ask for `gen_proof(old_size)`, verify, and only then trust the new root. if the check fails it keeps the old one.
 
-## 9. API reference
+## cost
 
-```python
-from merkle import MerkleTree, ProofStep, verify_proof, hash_leaf, hash_node, to_bytes
-```
+n = number of events.
 
-### `MerkleTree`
+| operation | where | time |
+|-|-|-|
+| build from file | `LogServer(...)`, `MerkleTree.build` | O(n), about 2n hashes |
+| append one event | `append`, `add_leaf` | O(log n), only the right edge changes |
+| append k events | `append_batch`, `add_leaves` | O(k log n) |
+| root | `get_root` | O(1) |
+| audit path | `gen_path` | O(log n) time and size |
+| consistency proof | `gen_proof` | O(log n) time and size |
+| membership check | `is_member` | O(log n) hashes |
+| consistency check | `is_consistent` | O(log n) hashes |
+| lookup by value | `index_of`, `x in tree` | O(1) average |
 
-| Member | Returns | Description |
-|---|---|---|
-| `MerkleTree(leaves=None)` | — | Build a tree from any iterable of items. |
-| `build(leaves)` | `str \| None` | Rebuild from scratch; returns root. |
-| `add_leaf(data)` | `str \| None` | Append one leaf in O(log n); returns root. |
-| `add_leaves(items)` | `str \| None` | Append several leaves; returns root. |
-| `update_leaf(i, data)` | `str \| None` | Replace leaf `i` with a full rebuild. |
-| `update_leaf_incremental(i, data)` | `str \| None` | Replace leaf `i`, O(log n). |
-| `root` | `str \| None` | Root hash (hex), `None` if empty. |
-| `height` | `int` | Number of levels (0 if empty). |
-| `leaf_hashes` | `list[str]` | Leaf hashes (hex). |
-| `level_hashes(k)` | `list[str]` | Hashes at level `k` (0 = leaves). Raises `IndexError`. |
-| `index_of(data)` | `int` | First index of `data`, or `-1`. |
-| `indices_of(data)` | `list[int]` | All indices of `data`. |
-| `generate_proof(i)` | `list[ProofStep]` | Inclusion proof, leaf → root. |
-| `len(tree)` | `int` | Number of leaves. |
-| `data in tree` | `bool` | Membership test. |
-| `print(tree)` / `repr(tree)` | — | Level-by-level view / one-line summary. |
+## design choices in the tree
 
-Errors: `IndexError` for an out-of-range leaf or level; `ValueError` when asking for a
-proof from an empty tree or when a proof step has an invalid position.
+| choice | other option | why |
+|-|-|-|
+| level lists | node objects only | parent and sibling are just `i // 2` and `i +- 1`, easy to print. the node view is there too for the lab |
+| keep the raw events | only hashes | allows rebuilds and lookup by value |
+| promote the unpaired node | duplicate it (bitcoin) | duplication lets two different lists share a root, promotion also makes O(log n) append possible |
+| 0x00 / 0x01 prefixes | plain sha256 | stops leaf and node confusion, same as rfc 6962 |
+| raw digests inside, hex outside | hex everywhere | hashes 65 bytes instead of 129, hex is easier to read and send |
+| `verify_proof` is a free function | method on the tree | checking a proof should not need the tree |
+| two update methods | only the fast one | the full rebuild is used to check the incremental one |
+| empty tree root is `None` | hash of empty string | makes "no data" explicit |
 
-### Functions
+## security
 
-| Function | Description |
-|---|---|
-| `verify_proof(leaf_data, proof, expected_root) -> bool` | Check inclusion against a hex root. |
-| `hash_leaf(data) -> bytes` | `SHA256(0x00 ‖ data)` |
-| `hash_node(left, right) -> bytes` | `SHA256(0x01 ‖ left ‖ right)` |
-| `to_bytes(data) -> bytes` | Input normalisation. |
+### duplicated last node (cve-2012-2459)
 
----
-
-## 10. Demo script (for presenting)
-
-Estimated time: **8–10 minutes**. Run everything from the `Lab4/` folder.
-
-### Part 1 — The scripted demo (2 min)
-
-```bash
-python3 main.py
-```
-
-Expected output:
+if an odd level duplicates its last node:
 
 ```
-Root: ['bac99e6bfdc5...']
-Level 1: ['6cb734bb736b...', '5f3e698cf937...']
-Leaves: ['a9e8895f52fa...', '4fb70daa0a6d...', '5f3e698cf937...']
-Root: 4cf1550349e5e301213ec722e8142f024e14dc740d4d299b0c71e72b53a5a1e5
-Contains event-5: True
-Valid proof: True
-Invalid proof: False
-New root after incremental update: e2759b18b51537cb21eb3f5520eec152b623a64a774a0583c474ce4e869a11d6
-Old proof still valid: False
+[A, B, C]     -> level 1: H(A,B), H(C,C)
+[A, B, C, C]  -> level 1: H(A,B), H(C,C)     same root
 ```
 
-**Talking points, line by line:**
+with promotion `[A, B, C]` gives `H(H(A,B), C)` and `[A, B, C, C]` gives `H(H(A,B), H(C,C))`, so the roots differ.
 
-1. *The tree print* — 3 events. Point out that `5f3e69…` appears on **both** the leaf
-   level and Level 1: event-3 has no partner, so it is **promoted**, not duplicated.
-2. *Root* — after appending events 4, 5 and 6, this 64-character value fingerprints all
-   six events.
-3. *Contains event-5: True* — O(1) dictionary lookup.
-4. *Valid proof: True* — event-5 proven with only 2 hashes (walk through §5.4).
-5. *Invalid proof: False* — same proof, tampered data → root mismatch.
-6. *New root after update* — changing one leaf changes the root; only `log n` hashes
-   recomputed.
-7. *Old proof still valid: False* — the old proof no longer matches. Tampering is
-   detected.
+### leaf and node confusion
 
-### Part 2 — Interactive walkthrough (4 min)
+without prefixes an attacker can submit a leaf whose data is exactly `left | right`. it hashes to the same value as the internal node, so a fake proof would pass. with `0x00` for leaves and `0x01` for nodes the two can never come from the same bytes.
 
-Start a Python shell in `Lab4/` with `python3` and paste:
+### what the root does not cover
+
+- the root has to come from a trusted place. the auditor trusts the first root it reads and after that only accepts new roots that pass a consistency check
+- `verify_proof` alone does not bind the index. the auditor does, because it derives the sides from the index and the size
+- after a change to an old event every old proof fails against the new root, which is the point
+
+## interactive checks
+
+from the project root, `python3`:
 
 ```python
 from merkle import MerkleTree, verify_proof, hash_leaf
 
-# Build and inspect
 tree = MerkleTree([f"event-{i}" for i in range(1, 7)])
-print(tree)          # shows promotion on Level 1 → Level 2
-tree.height          # 4
-len(tree)            # 6
-
-# Prove event-5
-i = tree.index_of("event-5")      # 4
-proof = tree.generate_proof(i)
-proof                              # 2 steps: right, then left
+print(tree)
+proof = tree.generate_proof(tree.index_of("event-5"))
 verify_proof("event-5", proof, tree.root)     # True
 verify_proof("event-5!", proof, tree.root)    # False
 
-# Proof size grows logarithmically
 big = MerkleTree(range(1_000_000))
-len(big.generate_proof(123_456))   # 20 hashes for a million items
-```
+len(big.generate_proof(123_456))              # 20 hashes for a million events
 
-**Talking point:** a million items, and the proof is 20 hashes (~640 bytes).
-
-### Part 3 — Security demos (2 min)
-
-```python
-# 8.1  Duplicate-last-node collision is prevented
+# duplicated last node does not collide
 MerkleTree(["A", "B", "C"]).root == MerkleTree(["A", "B", "C", "C"]).root   # False
 
-# 8.2  Leaf/node confusion is prevented
+# leaf / node confusion does not work
 left, right = hash_leaf("A"), hash_leaf("B")
 MerkleTree([left + right]).root == MerkleTree(["A", "B"]).root              # False
-```
 
-**Talking point:** both lines would print `True` in a naive implementation (the first
-was a real Bitcoin bug).
-
-### Part 4 — Fast append and update agree with a full rebuild (1 min)
-
-```python
+# fast append and update give the same root as a full rebuild
 a = MerkleTree()
 for x in range(100):
-    a.add_leaf(x)                    # O(log n) each
-a.root == MerkleTree(range(100)).root   # True
-
-b, c = MerkleTree(range(100)), MerkleTree(range(100))
-b.update_leaf_incremental(42, "x")  # O(log n)
-c.update_leaf(42, "x")              # full rebuild
-b.root == c.root                    # True
+    a.add_leaf(x)
+a.root == MerkleTree(range(100)).root         # True
 ```
 
-### Closing summary (30 s)
+## if something does not work
 
-> "A Merkle tree turns a whole dataset into one 32-byte value. Anyone with that value
-> can verify any single item with a log-sized proof, and any change anywhere changes
-> the root. Our implementation adds domain-separated hashing and node promotion to
-> avoid two well-known attacks, and supports O(log n) appends, updates and proofs."
+- `ModuleNotFoundError: No module named 'merkle'`: run from the project root, and start the server with `python3 -m server.server`, not `python3 server/server.py`
+- `ConnectionRefusedError` from the client or auditor: the server is not running, or it is on another port (`--url http://host:port`)
+- `OSError: [Errno 48] Address already in use`: an old server is still running on port 8000, stop it first
+- the auditor says `NOT consistent` right after a restart: `audit.log` was changed, or it is a different log. delete `audit.log` to start fresh
+- `IndexError` from `gen_path`: the index is 1-based, from 1 to the log size
+- the server keeps `audit.log` in the folder you start it from
 
----
+## glossary
 
-## 11. Likely questions & answers
-
-**Q: Why not just hash the whole list once?**
-A single hash detects changes, but to prove one item is included you would need to
-send *every* item. A Merkle tree needs only `log n` hashes.
-
-**Q: Why is the proof for event-5 shorter than for event-1?**
-event-5's subtree is promoted at one level, so there is no sibling there and no step.
-
-**Q: What happens with duplicate data?**
-Duplicates are allowed. `index_of` returns the first position, `indices_of` returns
-all of them, and each duplicate has its own valid proof.
-
-**Q: Why keep the slow `update_leaf`?**
-It is obviously correct, so it is the reference that `update_leaf_incremental` is
-checked against.
-
-**Q: Is this the same as Bitcoin's tree?**
-Same idea, two differences: Bitcoin duplicates the last node (vulnerable, §8.1) and
-uses double-SHA-256 without domain separation. Ours follows the safer RFC 6962 approach
-for both.
-
-**Q: Is it the same as Certificate Transparency's tree?**
-Same hashing (`0x00`/`0x01` prefixes). CT splits the leaves at the largest power of
-two smaller than `n` instead of promoting, which gives a slightly different shape —
-so the roots are not interchangeable — but both are unambiguous.
-
-**Q: Can I remove a leaf?**
-Not supported. Merkle trees are usually used as append-only logs; removing data
-would rewrite history. You could rebuild with `build()` on a filtered list.
-
-**Q: How do two replicas find which data differs?**
-Compare roots. If they differ, compare the two children, then recurse only into the
-mismatching side — `O(k log n)` comparisons to find `k` differences
-(this is how Cassandra and DynamoDB do anti-entropy repair).
-
-**Q: Is SHA-256 secure enough?**
-Yes. No practical collision or second-preimage attack is known; it is used by Bitcoin,
-TLS certificates and Certificate Transparency.
-
----
-
-## 12. Glossary
-
-| Term | Meaning |
-|---|---|
-| **Leaf** | Bottom node; the hash of one data item. |
-| **Internal node** | Hash of its two children. |
-| **Root** | The single top hash; fingerprint of all the data. |
-| **Height** | Number of levels, leaves included. |
-| **Sibling** | The other child of the same parent. |
-| **Inclusion proof** | Sibling hashes from a leaf to the root, proving the leaf is in the tree. |
-| **Promotion** | Moving an unpaired node up to the next level unchanged. |
-| **Domain separation** | Different prefixes for different kinds of hash input so they can never collide. |
-| **Second-preimage attack** | Finding *different* input that produces a given hash. |
-| **Digest** | The output of a hash function (32 bytes for SHA-256, shown as 64 hex chars). |
+| term | meaning |
+|-|-|
+| leaf | bottom node, hash of one event |
+| internal node | hash of its two children |
+| root | the top hash, covers every event |
+| audit path | sibling hashes from a leaf to the root |
+| consistency proof | hashes that show a bigger log starts with the old one |
+| promotion | moving an unpaired node up unchanged |
+| domain separation | different prefixes for different kinds of input |
+| digest | output of a hash, 32 bytes for sha-256, 64 hex characters |
