@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import time
 from typing import Any
-from xmlrpc.client import ServerProxy
+from xmlrpc.client import Fault, ServerProxy
 
 from merkle.hashing import hash_leaf, hash_node
 
@@ -114,14 +114,26 @@ class Auditor:
     def check_growth(self) -> bool:
         # take the newest root from the server and only accept it if it extends the one we trust
         old_size, old_root = self.size, self.root
-        while True:
-            self.refresh()
-            if old_size == 0:
-                return True
-            proof = self.server.gen_proof(old_size)
-            if self.server.get_size() == self.size:
-                break
-        if self.is_consistent(old_size, old_root, proof):
+        try:
+            while True:
+                self.refresh()
+                if old_size == 0:
+                    return True
+                if self.size < old_size:
+                    # the log shrank: events were removed, never consistent
+                    proof = None
+                    break
+                proof = self.server.gen_proof(old_size)
+                if self.server.get_size() == self.size:
+                    break
+        except (ValueError, Fault):
+            # the server could not give a proof for our size, treat it as a failed check
+            proof = None
+        except BaseException:
+            # server unreachable or interrupted: keep the old trusted values, let the caller decide
+            self.size, self.root = old_size, old_root
+            raise
+        if proof is not None and self.is_consistent(old_size, old_root, proof):
             return True
         self.size, self.root = old_size, old_root
         return False

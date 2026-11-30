@@ -59,7 +59,7 @@ the log files are written to a temp folder, so the repo stays clean.
 python3 -m unittest -v
 ```
 
-10 tests: the scenarios above, consistency for every m <= n up to 33, and two clients plus the auditor over rpc.
+12 tests: the scenarios above, consistency for every m <= n up to 33, a truncated log (in process and over rpc), and two clients plus the auditor over rpc.
 
 ### tree only
 
